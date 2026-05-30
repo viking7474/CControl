@@ -65,6 +65,15 @@ PUT http://127.0.0.1:46952/api/config
 - Nếu triển khai ở **Internet**: iPhone cần có kết nối internet và máy chủ Server phải có địa chỉ IP công cộng (Public IP) hoặc tên miền (Domain Name) với cổng dịch vụ được mở.
 
 
+### D. Khả năng tự phát triển Custom Client (Không dùng XXTouch)
+Hoàn toàn có thể tự phát triển một ứng dụng iOS riêng để kết nối tới server mà không cần dựa vào XXTouch, miễn là bạn đáp ứng được chuẩn giao thức:
+1. **Quản lý kết nối WebSocket:** Ứng dụng phải tự quản lý kết nối tới `ws://<host>:<port>/api/ws`, phản hồi các bản tin Ping/Pong và thực thi các lệnh điều khiển (Touch, Key, System) nhận được dưới dạng JSON.
+2. **Xác thực an toàn:** Mọi giao tiếp kiểm soát đều yêu cầu chữ ký HMAC-SHA256 gồm các tham số `ts`, `nonce`, và `sign` hợp lệ.
+3. **Vấn đề truyền luồng Video (H.264):**
+   - Mặc dù server có thể trung chuyển luồng video (base64/binary) qua WebSocket, nhưng **không khuyến khích**.
+   - Nếu bạn chuyển luồng video qua WebSocket, bạn sẽ phá vỡ kiến trúc Frontend hiện tại (được thiết kế cho WebRTC). Bạn sẽ phải tự viết lại Frontend (dùng Jmuxer, WebCodecs) để vẽ video từ WebSocket.
+   - Quan trọng hơn, WebSocket chạy trên TCP. Truyền video thời gian thực qua TCP dễ gây ra hiện tượng *Head-of-line blocking*, dẫn đến giật lag và tăng độ trễ theo thời gian. Do đó, Custom Client vẫn nên tích hợp SDK WebRTC (sử dụng UDP) để giao tiếp đồng bộ với luồng xử lý chuẩn của hệ thống.
+
 ## 3. Phân tích sâu phần Tunnel (TURN / WebRTC)
 
 Tính năng quan trọng nhất để mang lại trải nghiệm độ trễ thấp khi điều khiển màn hình (truyền hình ảnh từ iPhone lên trình duyệt, gửi thao tác vuốt/chạm xuống iPhone) là sử dụng công nghệ **WebRTC**. Tuy nhiên, WebRTC cần cơ chế NAT Traversal (vượt tường lửa) để hai điểm đầu cuối (Browser và iPhone) tìm thấy nhau.
@@ -85,15 +94,43 @@ Thường thì cả thiết bị iPhone (đang dùng 4G, hoặc sau router Wifi)
    ./xxtcloudserver -set-turn-ip <IP_Public>
    ```
    Điều này ghi vào cấu hình `xxtcloudserver.json` cờ `turnEnabled: true` và `turnPublicIP: <IP_Public>`.
-   Máy chủ cũng hỗ trợ cấu hình ICE server bên ngoài qua trường `customIceServers`.
 
-3. **Cơ chế thiết lập kết nối (Signaling) qua `control/http` WebSocket:**
+3. **Cơ chế Customize ICE Servers (Tùy biến máy chủ STUN/TURN):**
+   Mặc dù hệ thống có sẵn máy chủ TURN nội bộ, nhưng quản trị viên hoàn toàn có thể tự cấu hình thêm máy chủ ICE bên ngoài qua mảng `customIceServers` trong `xxtcloudserver.json`.
+
+   *Ví dụ về cấu hình ICE từ bên thứ 3:*
+   ```json
+   "customIceServers": [
+     {
+       "urls": ["stun:stun.l.google.com:19302"]
+     },
+     {
+       "urls": ["turn:turn.example.com:3478"],
+       "username": "my-user",
+       "credential": "my-password"
+     }
+   ]
+   ```
+
+   **Mục đích sử dụng:**
+   - Khi bạn không muốn mở cổng UDP/TCP trên máy chủ của mình (hoặc bị giới hạn bởi Cloud Provider). Lúc này bạn tắt Local TURN (`"turnEnabled": false`) và hoàn toàn dựa vào dịch vụ TURN bên ngoài (như Twilio, Metered).
+   - Khi bạn muốn gia tăng tỷ lệ đâm thủng NAT: Mở Local TURN nhưng kết hợp thêm STUN công cộng của Google.
+
+   **Hành vi hợp nhất (Merging) của hệ thống:**
+   - Nếu *cả hai* đều bật (Turn nội bộ `true` + Có cấu hình `customIceServers`): Hệ thống sẽ gộp cả hai danh sách lại và đẩy xuống thiết bị.
+   - Nếu Turn nội bộ `false` + Có cấu hình `customIceServers`: Chỉ dùng máy chủ bên ngoài.
+   - Nếu *cả hai* đều tắt: WebRTC sẽ cố gắng dò đường trực tiếp P2P (chỉ khả thi trong nội bộ LAN).
+
+   **Cảnh báo bảo mật quan trọng:**
+   Các thông tin nằm trong mảng `customIceServers` (bao gồm cả `username` và `credential`) sẽ được đóng gói lại thành chuỗi Base64 JSON và **gửi dưới dạng Plain Text (có thể đọc được)** xuống thiết bị qua tín hiệu WebSocket. Do đó, **không bao giờ sử dụng mật khẩu tĩnh quan trọng** tại đây. Hãy sử dụng những dịch vụ TURN cho phép sinh Temporary Credentials (chứng chỉ tạm thời) hoặc là những credential chia sẻ công khai không ảnh hưởng tới bảo mật.
+
+4. **Cơ chế thiết lập kết nối (Signaling) qua `control/http` WebSocket:**
    Để thiết lập phiên WebRTC, hai bên cần trao đổi thông tin SDP (Session Description Protocol) và các ICE Candidates.
    Trong `XXTCloudControl`, quá trình Signaling này không cần phải có một server báo hiệu riêng lẻ. Trình duyệt gửi các gói tin có dạng `control/http` (xem file `server/request_translator.go`) tới WebSocket của Server. Server sẽ đóng gói yêu cầu HTTP ảo này và gửi xuống iPhone qua kênh WebSocket đã có sẵn.
    - Khi iPhone nhận được HTTP request giả lập này, nó sẽ chuyển đổi thành cuộc gọi API WebRTC ở cổng nội bộ của thiết bị.
    - Nhờ đó, máy chủ tự động "tiêm" (inject) danh sách `iceServers` (IP/thông tin xác thực của máy chủ TURN nội bộ) vào thiết bị.
 
-4. **Luồng dữ liệu trong quá trình WebRTC chạy:**
+5. **Luồng dữ liệu trong quá trình WebRTC chạy:**
    - Nếu điều kiện mạng lý tưởng (cùng LAN), WebRTC trên trình duyệt và iPhone sẽ truyền thẳng P2P với nhau. Không tốn băng thông máy chủ.
    - Nếu không thể P2P, chúng sẽ gửi các gói dữ liệu Video (H.264) thông qua dải cổng relay `49152 - 65535` (UDP) của Server. Lúc này Server đóng vai trò trung chuyển lưu lượng lớn. Do đó WebRTC rất nhạy cảm với việc đóng mở port. Hệ thống yêu cầu tường lửa phải cho phép giao tiếp qua các cổng TURN.
 
