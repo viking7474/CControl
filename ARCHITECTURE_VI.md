@@ -1,0 +1,104 @@
+# Kiến Trúc và Vận Hành XXTCloudControl
+
+Tài liệu này mô tả sơ đồ vận hành của mã nguồn `XXTCloudControl`, những yêu cầu cần thiết để thiết bị iPhone có thể kết nối được tới máy chủ, và phân tích chi tiết về cơ chế Tunnel (TURN/WebRTC).
+
+## 1. Sơ đồ vận hành tổng thể
+
+`XXTCloudControl` là một hệ thống đám mây để quản lý và điều khiển từ xa các thiết bị iOS (iPhone/iPad) đã cài đặt XXTouch. Hệ thống bao gồm 3 thành phần chính:
+
+1. **Frontend (Bảng quản trị Web):** Được viết bằng SolidJS (nằm trong thư mục `frontend/`). Đây là giao diện người dùng để quản lý các thiết bị, nhóm, tập lệnh, tệp tin và xem màn hình thiết bị theo thời gian thực.
+2. **Server (Máy chủ backend):** Được viết bằng Golang (nằm trong thư mục `server/`). Nó phục vụ tĩnh cho phần Frontend, cung cấp HTTP API để xác thực/quản lý, và chạy một **WebSocket Server** để giao tiếp hai chiều với các thiết bị iPhone. Ngoài ra, nó còn chứa một TURN server tích hợp để hỗ trợ WebRTC.
+3. **Device Client (Thiết bị iPhone):** Các thiết bị iPhone đã được jailbreak và cài đặt ứng dụng XXTouch. Các thiết bị này chạy một thư viện client bằng Lua để kết nối liên tục đến WebSocket của Server.
+
+### Luồng kết nối (Connection Flow)
+
+```text
++----------------+        (1) HTTP / WebSocket       +------------------+
+|                |  <------------------------------  |                  |
+| Web Dashboard  |        (4) WebRTC (P2P/TURN)      |   Server (Go)    |
+| (Trình duyệt)  |  <==============================  | - HTTP API       |
+|                |                                   | - WebSocket API  |
++----------------+                                   | - TURN Server    |
+                                                     +------------------+
+                                                               ^
+                                                               |
+                                            (2) WebSocket      |  (3) WebRTC
+                                             (Liên tục)        |  (P2P/TURN)
+                                                               v
+                                                     +------------------+
+                                                     |    iPhone        |
+                                                     |  (XXTouch App)   |
+                                                     +------------------+
+```
+
+1. **Web Dashboard <-> Server:** Trình duyệt tải giao diện từ Server và kết nối tới WebSocket để nhận luồng cập nhật thiết bị, gửi lệnh điều khiển.
+2. **iPhone <-> Server:** iPhone khởi tạo kết nối WebSocket (`ws://<server_ip>:<port>/api/ws`) tới máy chủ. Nhờ kết nối này, máy chủ có thể đẩy lệnh điều khiển xuống (ví dụ: touch, key, run script) và nhận lại trạng thái của thiết bị (ví dụ: log, tình trạng màn hình).
+3. & 4. **WebRTC Tunnel:** Khi người dùng mở chức năng điều khiển màn hình theo thời gian thực (Remote Desktop), một luồng kết nối WebRTC sẽ được thiết lập giữa trình duyệt và thiết bị iPhone. Nếu mạng của cả hai không thể kết nối P2P (Peer-to-Peer) trực tiếp (do NAT/Firewall), luồng WebRTC này sẽ được chuyển tiếp (relay) qua TURN server tích hợp trong phần Server.
+
+
+## 2. iPhone cần những gì để kết nối đến Server?
+
+Để một thiết bị iPhone kết nối thành công tới hệ thống máy chủ `XXTCloudControl`, các điều kiện sau cần được đáp ứng:
+
+### A. Yêu cầu về phần mềm (Trên thiết bị)
+- Thiết bị đã được Jailbreak.
+- Cài đặt ứng dụng **XXTouch** phiên bản `1.3.8-20260122000000+`. XXTouch là phần mềm cho phép tự động hóa trên iOS và cung cấp thư viện để chạy các tệp Lua.
+- Các script client (Lua WebSocket) của dự án. Thực chất, trong XXTouch đã tích hợp sẵn thư viện cloud client tại đường dẫn `/var/mobile/Media/1ferver/bin/open-cloud-control-client.lua`.
+
+### B. Yêu cầu cấu hình địa chỉ Server
+Bạn phải khai báo cho iPhone biết địa chỉ của Server. Điều này có thể làm bằng 3 cách:
+1. Chạy đoạn script `XXT Vân Không Thiết Lập.lua` (hoặc `XXT 云控设置.lua`) trên ứng dụng XXTouch và nhập địa chỉ WebSocket của Server: `ws://<host>:<port>/api/ws` (Hoặc `wss://` nếu Server dùng TLS/HTTPS).
+2. Tải script tự động sinh ra từ giao diện dashboard hoặc qua API: `http://<host>:46980/api/download-bind-script?host=<host>&port=46980` rồi cho chạy trên XXTouch.
+3. Gửi HTTP request trực tiếp tới API nội bộ của ứng dụng XXTouch đang chạy trên iPhone (API này mặc định chạy ở port `46952` trên localhost của máy):
+```json
+PUT http://127.0.0.1:46952/api/config
+{
+  "cloud": {
+    "enable": true,
+    "address": "ws://<host>:46980/api/ws"
+  }
+}
+```
+
+### C. Yêu cầu về mạng lưới
+- Nếu triển khai ở trong **Mạng LAN**: Điện thoại iPhone phải cùng mạng Wi-Fi/LAN với máy chủ và không bị tường lửa chặn cổng (mặc định là `46980`).
+- Nếu triển khai ở **Internet**: iPhone cần có kết nối internet và máy chủ Server phải có địa chỉ IP công cộng (Public IP) hoặc tên miền (Domain Name) với cổng dịch vụ được mở.
+
+
+## 3. Phân tích sâu phần Tunnel (TURN / WebRTC)
+
+Tính năng quan trọng nhất để mang lại trải nghiệm độ trễ thấp khi điều khiển màn hình (truyền hình ảnh từ iPhone lên trình duyệt, gửi thao tác vuốt/chạm xuống iPhone) là sử dụng công nghệ **WebRTC**. Tuy nhiên, WebRTC cần cơ chế NAT Traversal (vượt tường lửa) để hai điểm đầu cuối (Browser và iPhone) tìm thấy nhau.
+
+### Vấn đề của WebRTC trong Môi trường Thực Tế
+Thường thì cả thiết bị iPhone (đang dùng 4G, hoặc sau router Wifi) và Trình duyệt người dùng (ở một văn phòng khác) đều nằm sau NAT (Network Address Translation). Chúng không có IP public để nói chuyện trực tiếp.
+-> Giải pháp: Sử dụng ICE (Interactive Connectivity Establishment) cùng với **STUN/TURN server**.
+
+### Cơ chế hoạt động của TURN Server trong mã nguồn
+
+1. **TURN Tích hợp bằng Golang:**
+   - Thay vì phải phụ thuộc vào phần mềm bên ngoài (như Coturn), `XXTCloudControl` **tự tích hợp một TURN Server bằng Golang** ngay bên trong (xem file `server/turn.go`).
+   - Server này lắng nghe mặc định ở cổng UDP/TCP `43478` cho việc thiết lập và trao đổi bản tin STUN/TURN, và sử dụng dải cổng UDP `49152 - 65535` để relay (chuyển tiếp) lưu lượng dữ liệu (âm thanh/hình ảnh).
+
+2. **Cách cấu hình Tunnel:**
+   Để kích hoạt tính năng này, quản trị viên khởi chạy máy chủ kèm IP Public.
+   ```bash
+   ./xxtcloudserver -set-turn-ip <IP_Public>
+   ```
+   Điều này ghi vào cấu hình `xxtcloudserver.json` cờ `turnEnabled: true` và `turnPublicIP: <IP_Public>`.
+   Máy chủ cũng hỗ trợ cấu hình ICE server bên ngoài qua trường `customIceServers`.
+
+3. **Cơ chế thiết lập kết nối (Signaling) qua `control/http` WebSocket:**
+   Để thiết lập phiên WebRTC, hai bên cần trao đổi thông tin SDP (Session Description Protocol) và các ICE Candidates.
+   Trong `XXTCloudControl`, quá trình Signaling này không cần phải có một server báo hiệu riêng lẻ. Trình duyệt gửi các gói tin có dạng `control/http` (xem file `server/request_translator.go`) tới WebSocket của Server. Server sẽ đóng gói yêu cầu HTTP ảo này và gửi xuống iPhone qua kênh WebSocket đã có sẵn.
+   - Khi iPhone nhận được HTTP request giả lập này, nó sẽ chuyển đổi thành cuộc gọi API WebRTC ở cổng nội bộ của thiết bị.
+   - Nhờ đó, máy chủ tự động "tiêm" (inject) danh sách `iceServers` (IP/thông tin xác thực của máy chủ TURN nội bộ) vào thiết bị.
+
+4. **Luồng dữ liệu trong quá trình WebRTC chạy:**
+   - Nếu điều kiện mạng lý tưởng (cùng LAN), WebRTC trên trình duyệt và iPhone sẽ truyền thẳng P2P với nhau. Không tốn băng thông máy chủ.
+   - Nếu không thể P2P, chúng sẽ gửi các gói dữ liệu Video (H.264) thông qua dải cổng relay `49152 - 65535` (UDP) của Server. Lúc này Server đóng vai trò trung chuyển lưu lượng lớn. Do đó WebRTC rất nhạy cảm với việc đóng mở port. Hệ thống yêu cầu tường lửa phải cho phép giao tiếp qua các cổng TURN.
+
+### Tóm tắt luồng Tunnel
+- **Bước 1:** Trình duyệt yêu cầu xem màn hình -> Gửi lệnh Signaling bằng gói `control/http` có đích đến là iPhone, đi qua đường hầm WebSocket tới Server.
+- **Bước 2:** Server dịch lệnh này, chèn thêm cấu hình TURN nội bộ vào, rồi gửi tiếp qua WebSocket xuống iPhone.
+- **Bước 3:** iPhone nhận lệnh, tạo SDP Answer và ICE Candidate gửi ngược về Trình duyệt (cũng qua WebSocket).
+- **Bước 4:** Trình duyệt và iPhone kết nối thành công WebRTC. Từ lúc này luồng hình ảnh/chuột sẽ truyền qua kênh TURN (UDP `43478`, UDP `49152-65535`) mà **không qua WebSocket nữa**, giúp đảm bảo độ trễ siêu thấp.
