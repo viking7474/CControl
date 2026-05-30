@@ -2,13 +2,24 @@
 
 Tài liệu này mô tả sơ đồ vận hành của mã nguồn `XXTCloudControl`, những yêu cầu cần thiết để thiết bị iPhone có thể kết nối được tới máy chủ, và phân tích chi tiết về cơ chế Tunnel (TURN/WebRTC).
 
-## 1. Sơ đồ vận hành tổng thể
+## 1. Quyết định kiến trúc & Sơ đồ vận hành tổng thể
 
 `XXTCloudControl` là một hệ thống đám mây để quản lý và điều khiển từ xa các thiết bị iOS (iPhone/iPad) đã cài đặt XXTouch. Hệ thống bao gồm 3 thành phần chính:
 
 1. **Frontend (Bảng quản trị Web):** Được viết bằng SolidJS (nằm trong thư mục `frontend/`). Đây là giao diện người dùng để quản lý các thiết bị, nhóm, tập lệnh, tệp tin và xem màn hình thiết bị theo thời gian thực.
 2. **Server (Máy chủ backend):** Được viết bằng Golang (nằm trong thư mục `server/`). Nó phục vụ tĩnh cho phần Frontend, cung cấp HTTP API để xác thực/quản lý, và chạy một **WebSocket Server** để giao tiếp hai chiều với các thiết bị iPhone. Ngoài ra, nó còn chứa một TURN server tích hợp để hỗ trợ WebRTC.
 3. **Device Client (Thiết bị iPhone):** Các thiết bị iPhone đã được jailbreak và cài đặt ứng dụng XXTouch. Các thiết bị này chạy một thư viện client bằng Lua để kết nối liên tục đến WebSocket của Server.
+
+### Tại sao lại chọn Golang làm Backend Server?
+Có những lý do cốt lõi để tác giả sử dụng Golang thay vì Node.js hay Python:
+- **Hiệu năng WebSocket (Concurrency):** Hệ thống cần duy trì hàng nghìn kết nối WebSocket kéo dài (long-lived) tới các thiết bị để nhận nhịp tim và đẩy lệnh. Nhờ mô hình *Goroutines*, Go xử lý hàng ngàn luồng đồng thời cực kỳ nhẹ và tiêu tốn ít RAM.
+- **Biên dịch độc lập (Standalone Binary):** Go có thể biên dịch mã nguồn thành một file nhị phân duy nhất (`.exe` trên Windows hoặc file binary trên Linux). Người dùng chỉ cần tải về và chạy, không cần cài đặt môi trường (runtime) rườm rà.
+- **Network Programming:** Go xử lý socket mạng lưới cực tốt ở mức thấp. Nhờ đó dự án đã có thể tự viết hẳn một máy chủ TURN UDP/TCP nhúng sâu bên trong mà không cần phụ thuộc thư viện đồ sộ bên ngoài.
+
+### Mối quan hệ giữa Frontend và Server (Mô hình triển khai)
+Mặc dù Frontend và Backend nằm ở hai thư mục độc lập, bạn có thể triển khai hệ thống theo 2 cách:
+- **Mô hình Tích hợp (All-in-one / Khuyến nghị):** Server Golang được thiết kế để tự động host (phục vụ tĩnh) bộ file Frontend. Khi Frontend được build ra thư mục `dist/`, cấu hình Golang `frontend_dir` sẽ trỏ tới đây. Khi đó chỉ cần chạy 1 file Golang duy nhất là bạn có cả giao diện Web lẫn API.
+- **Mô hình Phân tách (Decoupled):** Bạn có thể mang bộ build Frontend đẩy lên các CDN tĩnh (Vercel, Cloudflare Pages, Nginx), và chạy file nhị phân Golang trên một VPS riêng lẻ. Tại giao diện đăng nhập của Web, bạn chỉ cần gõ địa chỉ IP của VPS Golang là hệ thống sẽ hoạt động.
 
 ### Luồng kết nối (Connection Flow)
 
@@ -64,8 +75,15 @@ PUT http://127.0.0.1:46952/api/config
 - Nếu triển khai ở trong **Mạng LAN**: Điện thoại iPhone phải cùng mạng Wi-Fi/LAN với máy chủ và không bị tường lửa chặn cổng (mặc định là `46980`).
 - Nếu triển khai ở **Internet**: iPhone cần có kết nối internet và máy chủ Server phải có địa chỉ IP công cộng (Public IP) hoặc tên miền (Domain Name) với cổng dịch vụ được mở.
 
+### D. Triển khai máy chủ lên Cloudflare Workers có được không?
+Mã nguồn máy chủ hiện tại **không thể chạy trực tiếp** trên các nền tảng Serverless Edge Computing như Cloudflare Workers.
+Lý do là Cloudflare Workers chạy V8 Isolates, không phải là một hệ điều hành thực sự. Do đó nó không đáp ứng được yêu cầu của hệ thống:
+1. Thiếu File System để lưu trữ cấu hình, tập lệnh và dữ liệu thiết bị xuống ổ cứng (`server/data/`).
+2. Khó khăn trong việc duy trì hàng ngàn WebSocket chạy nền (Long-lived connections) và giữ state (Stateful) nếu không cấu trúc lại kiến trúc sang Durable Objects và viết lại bằng TypeScript.
+Tuy nhiên, có một thành phần bạn **rất nên sử dụng của Cloudflare**, đó chính là dịch vụ TURN (Cloudflare Calls) để cấu hình vào mục `customIceServers` (Sẽ phân tích rõ hơn ở phần 3).
 
-### D. Khả năng tự phát triển Custom Client (Không dùng XXTouch)
+
+### E. Khả năng tự phát triển Custom Client (Không dùng XXTouch)
 Hoàn toàn có thể tự phát triển một ứng dụng iOS riêng để kết nối tới server mà không cần dựa vào XXTouch, miễn là bạn đáp ứng được chuẩn giao thức:
 1. **Quản lý kết nối WebSocket:** Ứng dụng phải tự quản lý kết nối tới `ws://<host>:<port>/api/ws`, phản hồi các bản tin Ping/Pong và thực thi các lệnh điều khiển (Touch, Key, System) nhận được dưới dạng JSON.
 2. **Xác thực an toàn:** Mọi giao tiếp kiểm soát đều yêu cầu chữ ký HMAC-SHA256 gồm các tham số `ts`, `nonce`, và `sign` hợp lệ.
